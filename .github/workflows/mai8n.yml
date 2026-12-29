@@ -1,16 +1,16 @@
-name: Fetch & Extract XAPK/APK (Complete)
+name: Fetch & Extract ExitLag Bundle
 
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: "Direct XAPK/APK download URL"
+        description: "Direct XAPK/APK URL or APKPure /download page URL"
         required: true
         default: "https://d.cdnpure.com/b/XAPK/com.exitlag.gamebooster?version=latest&fd=1"
       dest:
         description: "Destination folder inside the repo"
         required: true
-        default: "extracted_xapk"
+        default: "extracted_exitlag"
       branch:
         description: "Target branch"
         required: true
@@ -20,9 +20,9 @@ on:
         required: true
         default: "90"
       release_tag:
-        description: "Release tag to attach full archive & oversized files (leave empty to auto-name)"
+        description: "Release tag to attach full archive & oversized files"
         required: false
-        default: "latest-xapk"
+        default: "exitlag-latest"
 
 permissions:
   contents: write
@@ -36,66 +36,83 @@ jobs:
         with:
           ref: ${{ inputs.branch }}
 
-      - name: Download, verify & inspect archive
+      - name: Resolve URL & download archive
         shell: bash
         env:
-          DOWNLOAD_URL: ${{ inputs.url }}
+          INPUT_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
+          UA="Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36"
+
           curl -fSL --retry 3 --retry-delay 3 --max-time 600 \
             -D headers.txt \
-            -A "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36" \
+            -A "$UA" \
             -e "https://apkpure.com/" \
             -o archive.bin \
-            "$DOWNLOAD_URL"
-
-          echo "=== RESPONSE HEADERS ==="
-          cat headers.txt
-          echo "=== SIZE & TYPE ==="
-          ls -lh archive.bin
-          file archive.bin || true
-          sha256sum archive.bin > archive.sha256
-          cat archive.sha256
+            "$INPUT_URL"
 
           MAGIC=$(head -c 2 archive.bin || true)
           if [ "$MAGIC" != "PK" ]; then
-            echo "ERROR: Not a ZIP/XAPK/APK archive (likely HTML/challenge)."
-            head -c 500 archive.bin; echo ""
+            echo "Input URL returned non-ZIP content; checking if it's an HTML download page..."
+            RESOLVED_URL=$(grep -Eo 'https?://[^"'\'' >]+(cdnpure|apkpure)[^"'\'' >]*(XAPK|APK|download|version=)[^"'\'' >]*' archive.bin | head -n 1 || true)
+            if [ -n "$RESOLVED_URL" ]; then
+              echo "Resolved direct URL: $RESOLVED_URL"
+              curl -fSL --retry 3 --retry-delay 3 --max-time 600 \
+                -D headers.txt \
+                -A "$UA" \
+                -e "$INPUT_URL" \
+                -o archive.bin \
+                "$RESOLVED_URL"
+              MAGIC=$(head -c 2 archive.bin || true)
+            fi
+          fi
+
+          if [ "$MAGIC" != "PK" ]; then
+            echo "ERROR: Could not obtain a valid ZIP/APK/XAPK (likely Cloudflare/JS challenge)."
+            head -c 400 archive.bin; echo ""
             exit 1
           fi
 
-          echo "=== ARCHIVE CONTENTS ==="
+          ls -lh archive.bin
+          sha256sum archive.bin > archive.sha256
           unzip -l archive.bin > archive.manifest.txt
-          cat archive.manifest.txt
+          head -n 40 archive.manifest.txt
+          echo "Total entries: $(wc -l < archive.manifest.txt)"
 
-      - name: Extract archive & separate oversized files
+      - name: Classify bundle & extract
         shell: bash
         env:
           DEST_DIR: ${{ inputs.dest }}
           MAX_MB: ${{ inputs.max_git_file_mb }}
         run: |
           set -euo pipefail
+          rm -rf "$DEST_DIR" oversized_release_assets
           mkdir -p "$DEST_DIR" oversized_release_assets
 
-          # فك كامل بدون استثناء
+          if unzip -l archive.bin | grep -qE '\.apk($|[[:space:]])|manifest\.json'; then
+            echo "BUNDLE_TYPE=xapk" > bundle.meta
+            ASSET_NAME="exitlag_bundle.xapk"
+          else
+            echo "BUNDLE_TYPE=apk" > bundle.meta
+            ASSET_NAME="exitlag_bundle.apk"
+          fi
+          echo "ASSET_NAME=$ASSET_NAME" >> bundle.meta
+          cat bundle.meta
+
           unzip -q -o archive.bin -d "$DEST_DIR"
 
-          # نقل الملفات التي تتجاوز حد Git إلى مجلد مرفقات الريليز (بدل حذفها)
           while IFS= read -r -d '' f; do
-            base_name=$(basename "$f")
             rel_safe=$(echo "$f" | sed "s|^${DEST_DIR}/||; s|/|__|g")
             mv "$f" "oversized_release_assets/${rel_safe}"
-            echo "MOVED TO RELEASE ASSET: $f -> oversized_release_assets/${rel_safe}"
+            echo "MOVED TO RELEASE: $f -> oversized_release_assets/${rel_safe}"
           done < <(find "$DEST_DIR" -type f -size "+${MAX_MB}M" -print0)
 
-          # حفظ سجل الفحص داخل المجلد
           cp archive.manifest.txt "$DEST_DIR/_manifest.txt"
           cp archive.sha256 "$DEST_DIR/_sha256.txt"
+          cp bundle.meta "$DEST_DIR/_bundle.meta"
+          cp archive.bin "oversized_release_assets/${ASSET_NAME}"
 
-          # تجهيز نسخة أرشيف كاملة باسم واضح للريليز
-          cp archive.bin "oversized_release_assets/source_archive.xapk"
-
-      - name: Publish full archive & oversized files to GitHub Release
+      - name: Publish full bundle to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,14 +121,12 @@ jobs:
           URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
-          if [ -z "$TAG" ]; then
-            TAG="xapk-$(date -u +%Y%m%d-%H%M%S)"
-          fi
+          TAG="${TAG:-exitlag-$(date -u +%Y%m%d-%H%M%S)}"
 
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$REPO" \
-              --title "XAPK Bundle ($TAG)" \
-              --notes "Source URL: $URL"
+              --title "ExitLag Bundle ($TAG)" \
+              --notes "Requested URL: $URL"
           fi
 
           shopt -s nullglob
@@ -120,15 +135,14 @@ jobs:
             gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
           fi
 
-      - name: Commit & push extracted repo files
+      - name: Commit & push extracted files
         shell: bash
         env:
           DEST_DIR: ${{ inputs.dest }}
-          DOWNLOAD_URL: ${{ inputs.url }}
+          URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
-          rm -f archive.bin headers.txt archive.manifest.txt archive.sha256
-          rm -rf oversized_release_assets
+          rm -rf archive.bin headers.txt archive.manifest.txt archive.sha256 bundle.meta oversized_release_assets
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -139,5 +153,5 @@ jobs:
             exit 0
           fi
 
-          git commit -m "Extract complete bundle from ${DOWNLOAD_URL}"
+          git commit -m "Fetch ExitLag bundle from ${URL}"
           git push origin HEAD:${{ inputs.branch }}

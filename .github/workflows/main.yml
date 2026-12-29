@@ -1,0 +1,88 @@
+name: Fetch & Extract XAPK/APK to Repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct XAPK/APK download URL"
+        required: true
+        default: "https://d.cdnpure.com/b/XAPK/com.exitlag.gamebooster?version=latest&fd=1"
+      dest:
+        description: "Destination folder inside the repo"
+        required: true
+        default: "extracted_xapk"
+      branch:
+        description: "Target branch"
+        required: true
+        default: "main"
+      max_file_mb:
+        description: "Skip files larger than this (MB) to stay under GitHub limits"
+        required: true
+        default: "90"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Download & verify archive
+        shell: bash
+        env:
+          DOWNLOAD_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          curl -fL --max-time 300 \
+            -A "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36" \
+            -e "https://apkpure.com/" \
+            -o archive.bin \
+            "$DOWNLOAD_URL"
+
+          file archive.bin
+          MAGIC=$(head -c 2 archive.bin || true)
+          if [ "$MAGIC" != "PK" ]; then
+            echo "ERROR: Downloaded file is not a valid ZIP/XAPK/APK (likely HTML/challenge)."
+            head -c 400 archive.bin; echo ""
+            exit 1
+          fi
+
+      - name: Extract & filter large files
+        shell: bash
+        env:
+          DEST_DIR: ${{ inputs.dest }}
+          MAX_MB: ${{ inputs.max_file_mb }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEST_DIR"
+          unzip -q -o archive.bin -d "$DEST_DIR"
+
+          # إزالة الملفات التي تتجاوز الحد المسموح (مثلاً ملفات OBB الضخمة)
+          find "$DEST_DIR" -type f -size "+${MAX_MB}M" -print -delete
+
+          # عدم تتبع الملفات المؤقتة
+          rm -f archive.bin
+
+      - name: Commit & push extracted files
+        shell: bash
+        env:
+          DEST_DIR: ${{ inputs.dest }}
+          DOWNLOAD_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A "$DEST_DIR"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract archive from ${DOWNLOAD_URL}"
+          git push origin HEAD:${{ inputs.branch }}

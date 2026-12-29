@@ -1,0 +1,143 @@
+name: Fetch & Extract XAPK/APK (Complete)
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct XAPK/APK download URL"
+        required: true
+        default: "https://d.cdnpure.com/b/XAPK/com.exitlag.gamebooster?version=latest&fd=1"
+      dest:
+        description: "Destination folder inside the repo"
+        required: true
+        default: "extracted_xapk"
+      branch:
+        description: "Target branch"
+        required: true
+        default: "main"
+      max_git_file_mb:
+        description: "Max single file size (MB) allowed inside Git repo (larger files go to Release)"
+        required: true
+        default: "90"
+      release_tag:
+        description: "Release tag to attach full archive & oversized files (leave empty to auto-name)"
+        required: false
+        default: "latest-xapk"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Download, verify & inspect archive
+        shell: bash
+        env:
+          DOWNLOAD_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 --retry-delay 3 --max-time 600 \
+            -D headers.txt \
+            -A "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36" \
+            -e "https://apkpure.com/" \
+            -o archive.bin \
+            "$DOWNLOAD_URL"
+
+          echo "=== RESPONSE HEADERS ==="
+          cat headers.txt
+          echo "=== SIZE & TYPE ==="
+          ls -lh archive.bin
+          file archive.bin || true
+          sha256sum archive.bin > archive.sha256
+          cat archive.sha256
+
+          MAGIC=$(head -c 2 archive.bin || true)
+          if [ "$MAGIC" != "PK" ]; then
+            echo "ERROR: Not a ZIP/XAPK/APK archive (likely HTML/challenge)."
+            head -c 500 archive.bin; echo ""
+            exit 1
+          fi
+
+          echo "=== ARCHIVE CONTENTS ==="
+          unzip -l archive.bin > archive.manifest.txt
+          cat archive.manifest.txt
+
+      - name: Extract archive & separate oversized files
+        shell: bash
+        env:
+          DEST_DIR: ${{ inputs.dest }}
+          MAX_MB: ${{ inputs.max_git_file_mb }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEST_DIR" oversized_release_assets
+
+          # فك كامل بدون استثناء
+          unzip -q -o archive.bin -d "$DEST_DIR"
+
+          # نقل الملفات التي تتجاوز حد Git إلى مجلد مرفقات الريليز (بدل حذفها)
+          while IFS= read -r -d '' f; do
+            base_name=$(basename "$f")
+            rel_safe=$(echo "$f" | sed "s|^${DEST_DIR}/||; s|/|__|g")
+            mv "$f" "oversized_release_assets/${rel_safe}"
+            echo "MOVED TO RELEASE ASSET: $f -> oversized_release_assets/${rel_safe}"
+          done < <(find "$DEST_DIR" -type f -size "+${MAX_MB}M" -print0)
+
+          # حفظ سجل الفحص داخل المجلد
+          cp archive.manifest.txt "$DEST_DIR/_manifest.txt"
+          cp archive.sha256 "$DEST_DIR/_sha256.txt"
+
+          # تجهيز نسخة أرشيف كاملة باسم واضح للريليز
+          cp archive.bin "oversized_release_assets/source_archive.xapk"
+
+      - name: Publish full archive & oversized files to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            TAG="xapk-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" \
+              --title "XAPK Bundle ($TAG)" \
+              --notes "Source URL: $URL"
+          fi
+
+          shopt -s nullglob
+          assets=(oversized_release_assets/* archive.sha256)
+          if [ ${#assets[@]} -gt 0 ]; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$REPO" --clobber
+          fi
+
+      - name: Commit & push extracted repo files
+        shell: bash
+        env:
+          DEST_DIR: ${{ inputs.dest }}
+          DOWNLOAD_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          rm -f archive.bin headers.txt archive.manifest.txt archive.sha256
+          rm -rf oversized_release_assets
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A "$DEST_DIR"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract complete bundle from ${DOWNLOAD_URL}"
+          git push origin HEAD:${{ inputs.branch }}
